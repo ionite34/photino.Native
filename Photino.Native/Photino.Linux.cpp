@@ -6,8 +6,7 @@
 #include <X11/Xlib.h>
 #include <webkit2/webkit2.h>
 #include <JavaScriptCore/JavaScript.h>
-#include <sstream>
-#include <iomanip>
+#include <cstring>
 #include <libnotify/notify.h>
 #include <dlfcn.h>	//for dynamically calling functions from shared libraries
 #include "json.hpp"
@@ -32,11 +31,6 @@ struct InvokeWaitInfo
 {
 	ACTION callback;
 	std::condition_variable completionNotifier;
-	bool isCompleted;
-};
-
-struct InvokeJSWaitInfo
-{
 	bool isCompleted;
 };
 
@@ -511,72 +505,74 @@ void Photino::Restore()
 	gtk_window_present(GTK_WINDOW(_window));
 }
 
-// From https://stackoverflow.com/a/33799784
-std::string escape_json(const std::string &s)
+// Appends s to out as the body of a double-quoted JavaScript string literal.
+static void append_js_string_body(std::string &out, const char *s)
 {
-	std::ostringstream o;
-	for (auto c = s.cbegin(); c != s.cend(); c++)
+	static const char hex[] = "0123456789abcdef";
+	const char *run = s;
+	for (; *s; s++)
 	{
-		switch (*c)
+		unsigned char c = (unsigned char)*s;
+		if (c >= 0x20 && c != '"' && c != '\\')
+			continue;
+
+		out.append(run, s - run);
+		run = s + 1;
+		switch (c)
 		{
 		case '"':
-			o << "\\\"";
+			out.append("\\\"");
 			break;
 		case '\\':
-			o << "\\\\";
-			break;
-		case '\b':
-			o << "\\b";
-			break;
-		case '\f':
-			o << "\\f";
+			out.append("\\\\");
 			break;
 		case '\n':
-			o << "\\n";
+			out.append("\\n");
 			break;
 		case '\r':
-			o << "\\r";
+			out.append("\\r");
 			break;
 		case '\t':
-			o << "\\t";
+			out.append("\\t");
 			break;
 		default:
-			if ('\x00' <= *c && *c <= '\x1f')
-			{
-				o << "\\u"
-				  << std::hex << std::setw(4) << std::setfill('0') << (int)*c;
-			}
-			else
-			{
-				o << *c;
-			}
+			out.append("\\u00");
+			out.push_back(hex[c >> 4]);
+			out.push_back(hex[c & 0xf]);
 		}
 	}
-	return o.str();
+	out.append(run, s - run);
 }
 
-static void webview_eval_finished(GObject *object, GAsyncResult *result, gpointer userdata)
+static void on_web_message_dispatched(GObject *webview, GAsyncResult *result, gpointer userdata)
 {
-	InvokeJSWaitInfo *waitInfo = (InvokeJSWaitInfo *)userdata;
-	waitInfo->isCompleted = true;
+	GError *error = NULL;
+	JSCValue *value = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(webview), result, &error);
+	if (value)
+	{
+		g_object_unref(value);
+	}
+	else
+	{
+		g_warning("Photino: a web message's dispatch failed: %s", error->message);
+		g_error_free(error);
+	}
 }
 
 void Photino::SendWebMessage(AutoString message)
 {
+	static const char prefix[] = "__dispatchMessageCallback(\"";
+	static const char suffix[] = "\")";
+	size_t length = strlen(message);
 	std::string js;
-	js.append("__dispatchMessageCallback(\"");
-	js.append(escape_json(message));
-	js.append("\")");
+	js.reserve(sizeof(prefix) + length + length / 8 + sizeof(suffix));
+	js.append(prefix);
+	append_js_string_body(js, message);
+	js.append(suffix);
 
-	InvokeJSWaitInfo invokeJsWaitInfo = {};
-
-	webkit_web_view_run_javascript(WEBKIT_WEB_VIEW(_webview), js.c_str(), NULL, webview_eval_finished, &invokeJsWaitInfo);
-	// Todo: Replace deprecated webkit_web_view_run_javascript webkit_web_view_evaluate_javascript
-
-	while (!invokeJsWaitInfo.isCompleted)
-	{
-		g_main_context_iteration(NULL, TRUE);
-	}
+	// Returns without waiting for the page. WebKit copies the script before returning, and each call
+	// is one IPC message that the page's process runs on receipt, so messages run in send order.
+	webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(_webview), js.data(), js.size(), NULL, NULL, NULL, on_web_message_dispatched, NULL);
 }
 
 void Photino::SetContextMenuEnabled(bool enabled)
